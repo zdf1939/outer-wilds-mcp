@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>星际拓荒 · 飞行录像</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#f5f0de;background:#11252c;font:14px/1.55 system-ui,sans-serif}
+main{padding:18px;background:radial-gradient(ellipse at top right,#244649,transparent 75%)}
+header,footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between}
+h1{font-size:16px;letter-spacing:.07em;font-weight:600;margin:0}
+h1::before{content:"✦";margin-right:10px;color:#ffb577}
+p{margin:12px 0;color:#c3ddda}
+small{color:#9ed6cd;font-variant-numeric:tabular-nums}
+video{width:100%;max-height:65vh;background:#090f12;border-radius:6px;margin:12px 0}
+button,a{font:inherit;font-weight:600;color:#142930;border:0;border-radius:6px;padding:7px 14px;background:#ffb577;text-decoration:none;cursor:pointer}
+button:disabled{opacity:.7;cursor:wait}
+a{background:#a7e1cf}
+progress{width:100%;accent-color:#ffb577;margin-bottom:8px}
+</style>
+<main>
+<header><h1>飞行录像</h1><small id="info"></small></header>
+<video controls playsinline hidden></video>
+<p role="status" aria-live="polite">正在读取录像信息…</p>
+<progress hidden></progress>
+<footer><button type="button" hidden>取回并播放</button><a download="Outer-Wilds.mp4" hidden>保存 MP4</a></footer>
+</main>
+<script>
+"use strict";
+const el = selector => document.querySelector(selector);
+const video = el("video"), save = el("a"), button = el("button"), bar = el("progress");
+const pending = new Map();
+let recording, file, serial = 0, connected = false;
+function send(message) {
+  window.parent.postMessage({jsonrpc:"2.0", ...message}, "*");
+}
+function request(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = ++serial;
+    const timer = setTimeout(() => { pending.delete(id); reject(Error("timeout")); }, 30000);
+    pending.set(id, reply => {
+      clearTimeout(timer);
+      pending.delete(id);
+      if (reply.error) reject(Error("rpc"));
+      else resolve(reply.result);
+    });
+    send({id, method, params});
+  });
+}
+function clearVideo() {
+  if (file) URL.revokeObjectURL(file);
+  file = null;
+  video.removeAttribute("src");
+  save.removeAttribute("href");
+  video.hidden = save.hidden = true;
+}
+function show(data) {
+  if (!data || !data.status || (recording && data.recording_id === recording.recording_id &&
+      recording.status === data.status && data.sha256 === recording.sha256)) return;
+  clearVideo();
+  recording = data;
+  bar.hidden = button.hidden = true;
+  button.disabled = false;
+  el("small").textContent = "";
+  const ready = data.status === "ready" && /^[a-f0-9]{32}$/.test(data.recording_id) &&
+    /^[a-f0-9]{64}$/.test(data.sha256) && Number.isInteger(data.parts) && data.parts > 0 &&
+    data.parts <= 4096 && data.size_bytes > 0 && data.size_bytes <= 512*1024*1024;
+  if (ready) {
+    button.hidden = false;
+    el("small").textContent = (data.frames / data.fps).toFixed(1) + " 秒 · " + data.fps +
+      " 帧/秒 · " + (data.size_bytes / 1048576).toFixed(1) + " MB";
+    el("p").textContent = "录像已保存在游戏电脑上。请在退出游戏或切换档案前取回。";
+  } else {
+    el("p").textContent = ({recording:"正在录制。结束后再查看这段录像。",
+      encoding:"正在合成画面和声音，请稍后重新查看。",empty:"没有录到画面。",
+      not_found:"当前游戏档案中没有这段录像。"})[data.status] || "暂时无法读取录像。";
+  }
+}
+window.addEventListener("message", e => {
+  if (e.source !== window.parent || e.data?.jsonrpc !== "2.0") return;
+  const msg = e.data;
+  if (msg.method === "ui/notifications/tool-result") show(msg.params?.structuredContent);
+  else if (msg.method === "ui/resource-teardown") {
+    recording = null;
+    clearVideo();
+    send({id:msg.id, result:{}});
+  } else if (!msg.method) pending.get(msg.id)?.(msg);
+});
+window.addEventListener("openai:set_globals", e => show(e.detail?.globals?.toolOutput));
+show(window.openai?.toolOutput);
+request("ui/initialize", {protocolVersion:"2026-01-26", appInfo:{name:"flight-video",version:"1.0.0"},
+  appCapabilities:{}}).then(() => {
+    connected = true;
+    send({method:"ui/notifications/initialized", params:{}});
+  }).catch(() => {});
+button.onclick = async () => {
+  const take = recording;
+  if (!take || button.disabled) return;
+  button.disabled = true;
+  bar.max = take.parts;
+  bar.value = 0;
+  bar.hidden = false;
+  try {
+    const bytes = new Uint8Array(take.size_bytes);
+    let offset = 0;
+    for (let i = 0; i < take.parts; i++) {
+      el("p").textContent = "正在取回 " + (i+1) + " / " + take.parts;
+      const args = {recording_id:take.recording_id, part:i};
+      const result = !connected && window.openai?.callTool
+        ? await window.openai.callTool("read_recording", args)
+        : await request("tools/call", {name:"read_recording", arguments:args});
+      if (take !== recording) return;
+      const meta = result.structuredContent;
+      if (meta?.part !== i || meta.sha256 !== take.sha256 || meta.recording_id !== take.recording_id)
+        throw Error("part");
+      const encoded = result.content?.find(c => c.type === "resource")?.resource?.blob;
+      if (!encoded) throw Error("blob");
+      const raw = atob(encoded);
+      for (let j = 0; j < raw.length; j++) bytes[offset++] = raw.charCodeAt(j);
+      bar.value++;
+    }
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    const hex = Array.from(hash, x => x.toString(16).padStart(2,"0")).join("");
+    if (offset !== bytes.length || hex !== take.sha256) throw Error("digest");
+    if (take !== recording) return;
+    file = URL.createObjectURL(new Blob([bytes], {type:"video/mp4"}));
+    save.href = video.src = file;
+    save.hidden = video.hidden = false;
+    button.hidden = true;
+    el("p").textContent = "已校验完整录像。";
+    video.play().catch(() => {});
+  } catch {
+    if (take === recording) el("p").textContent = "未能取回完整录像。可在游戏运行时重试，或从游戏电脑的录像目录取回。";
+  } finally {
+    if (take === recording) { bar.hidden = true; button.disabled = false; }
+  }
+};
+</script>
+</html>

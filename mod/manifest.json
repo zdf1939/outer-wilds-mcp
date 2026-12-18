@@ -1,0 +1,8 @@
+{
+  "filename": "OuterWildsMCP.dll",
+  "author": "Outer Wilds MCP contributors",
+  "name": "Outer Wilds MCP",
+  "uniqueName": "OuterWildsMCP.Bridge",
+  "version": "0.13.0",
+  "owmlVersion": "2.16.3"
+}
