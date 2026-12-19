@@ -8,6 +8,31 @@ using Object = UnityEngine.Object;
 
 namespace OuterWildsMCP
 {
+    internal static class MenuGuard
+    {
+        internal static bool Ready(Selectable selectable, SubmitAction action) =>
+            selectable && selectable.isActiveAndEnabled && selectable.IsInteractable() &&
+            action && action.isActiveAndEnabled;
+
+        // Callers must still identify the owning menu and any registered delegate.
+        internal static SubmitAction VisibleOk(PopupMenu popup, out string text, params UITextType[] questions)
+        {
+            text = null;
+            var stack = MenuStackManager.SharedInstance;
+            if (!popup || !popup.IsMenuEnabled() || stack == null || stack.Peek() != popup) return null;
+            var label = Field<Text>(popup, "_labelText");
+            var ok = Field<SubmitAction>(popup, "_okAction");
+            if (!label || !label.isActiveAndEnabled || !ok || !ok.isActiveAndEnabled) return null;
+            foreach (var question in questions)
+                if (label.text == UITextLibrary.GetString(question))
+                {
+                    text = Plain(label.text);
+                    return ok;
+                }
+            return null;
+        }
+    }
+
     internal sealed class Expedition
     {
         private string offered, token;
@@ -35,15 +60,9 @@ namespace OuterWildsMCP
             if (overlay)
             {
                 var popup = Field<PopupMenu>(title, "_okCancelPopup");
-                if (!popup || popup != overlay || !popup.IsMenuEnabled()) return null;
-                var label = Field<Text>(popup, "_labelText");
-                var ok = Field<SubmitAction>(popup, "_okAction");
-                // Only allow the game's single-button DLC information notices.
-                if (!label || !label.isActiveAndEnabled || !ok || !ok.isActiveAndEnabled ||
-                    (label.text != UITextLibrary.GetString(UITextType.MenuMessage_ReducedFrightOptionAvail) &&
-                     label.text != UITextLibrary.GetString(UITextType.MenuMessage_NewExhibit))) return null;
-                button = ok;
-                notice = Plain(label.text);
+                button = MenuGuard.VisibleOk(popup, out notice, UITextType.MenuMessage_ReducedFrightOptionAvail,
+                    UITextType.MenuMessage_NewExhibit);
+                if (!button) return null;
                 return "acknowledge";
             }
             // The top-level menu is outside the MenuStack and reports IsMenuEnabled=false
@@ -55,8 +74,7 @@ namespace OuterWildsMCP
             if (save == null || resume != (save.loopCount > 1)) return null;
             var selectable = Field<Selectable>(title, resume ? "_resumeGameButton" : "_newGameButton");
             var candidate = Field<SubmitActionLoadScene>(title, resume ? "_resumeGameAction" : "_newGameAction");
-            if (!selectable || !selectable.isActiveAndEnabled || !selectable.IsInteractable() ||
-                !candidate || !candidate.isActiveAndEnabled ||
+            if (!MenuGuard.Ready(selectable, candidate) ||
                 (bool)typeof(SubmitActionConfirm).GetField("_confirmPopupEnabled",
                     BindingFlags.NonPublic | BindingFlags.Instance).GetValue(candidate)) return null;
             button = candidate;

@@ -8,11 +8,10 @@ namespace OuterWildsMCP
 {
     public sealed partial class Bridge
     {
-        private sealed class InputRun
+        private sealed class InputRun : ActionRun
         {
             internal readonly JArray Results = new JArray(), Frames = new JArray();
             internal JObject[] Steps;
-            internal long SoundStart;
             internal SignalTrack Signals;
             internal float Start;
             internal int Duration, Count, Index, NextFrame;
@@ -30,49 +29,35 @@ namespace OuterWildsMCP
                 else StartCoroutine(FinishMenu(job));
                 return;
             }
-            var run = new InputRun {
-                Steps = series == null ? new[] { req } : series.Cast<JObject>().ToArray(),
-                Count = (int?)req["frames"] ?? 1
-            };
-            run.Duration = run.Steps.Sum(s => (int?)s["duration_ms"] ?? 0);
-            string action = (string)req["action"];
-            if (series != null)
+            int count = (int?)req["frames"] ?? 1;
+            var steps = series == null ? new[] { req } : InputPlan.Prepare(req, series, count);
+            if (steps == null)
             {
-                if (series.Count < 1 || series.Count > 8 || run.Count < 1 || run.Count > 5 ||
-                    run.Duration > (action == "listen" ? 10000 : action == "sequence" ? 6000 : 7000) ||
-                    (action != "sequence" && series.Count != 1) || run.Steps.Any(s =>
-                        (int)s["duration_ms"] < 50 || !(new[] { "move", "jump", "boost", "roll", "steer",
-                            "match", "wait", "primary" }).Contains((string)s["action"])))
-                {
-                    Complete(job, new { status = "invalid_input" });
-                    return;
-                }
-                for (int i = 0; i < series.Count; i++)
-                {
-                    var step = run.Steps[i];
-                    step["op"] = "input";
-                    step["strict"] = true;
-                    step["listen"] = action == "listen";
-                    if (action == "sequence") step["sequence_start"] = i == 0;
-                    step["token"] = req["token"];
-                    step["stop_on"] = req["stop_on"];
-                    if (action == "sequence") step["stop_when"] = req["stop_when"];
-                    step["hold_after"] = i == series.Count - 1 && (bool)req["hold_after"];
-                }
+                Complete(job, new { status = "invalid_input" });
+                return;
             }
+            var run = new InputRun {
+                Steps = steps, Count = count,
+                Duration = steps.Sum(s => (int?)s["duration_ms"] ?? 0)
+            };
             var result = explorer.Execute(run.Steps[0]);
             if (result != null || !explorer.controls.Running) { Complete(job, result); return; }
             run.Start = explorer.controls.body.Start;
-            run.SoundStart = replay.BeginSound(explorer.controls);
             if ((bool?)req["track_signals"] == true) run.Signals = new SignalTrack();
-            StartCoroutine(FinishInput(job, run));
+            RunAction(job, run, () => Advance(job, run));
         }
 
         private IEnumerator FinishMenu(Job job)
         {
             yield return null;
             yield return new WaitForEndOfFrame();
-            try { Complete(job, explorer.controls.ConfirmMenu((string)job.Request["action"] == "pause_menu")); }
+            if (!IsPending(job)) yield break;
+            try
+            {
+                string action = (string)job.Request["action"];
+                Complete(job, action == "meditate_menu" ? explorer.controls.ConfirmMeditation()
+                    : explorer.controls.ConfirmMenu(action == "pause_menu"));
+            }
             catch (Exception error) { Failed(job, error); }
         }
 
@@ -86,15 +71,30 @@ namespace OuterWildsMCP
             return null;
         }
 
-        private IEnumerator FinishInput(Job job, InputRun run)
+        private abstract class ActionRun
+        {
+            internal long SoundStart;
+            internal bool Audio;
+        }
+
+        private void RunAction(Job job, ActionRun run, Func<bool> advance)
+        {
+            run.Audio = (bool?)job.Request["audio"] == true;
+            if (run.Audio) run.SoundStart = replay.BeginSound(explorer.controls);
+            StartCoroutine(FinishAction(job, advance));
+        }
+
+        private IEnumerator FinishAction(Job job, Func<bool> advance)
         {
             var end = new WaitForEndOfFrame();
             while (true)
             {
                 yield return end;
+                // Never proceed to a new input/page after the bridge reservation expires.
+                if (!IsPending(job)) { explorer.controls.Abort(); break; }
                 try
                 {
-                    if (Advance(job, run)) break;
+                    if (advance()) break;
                 }
                 catch (Exception error)
                 {
@@ -105,6 +105,20 @@ namespace OuterWildsMCP
             }
         }
 
+        private static bool UnsafeCapture(string status) =>
+            status == "interrupted" || status == "scene_changed" || status == "transition_timeout" || status == "dead";
+
+        private string Sound(ActionRun run, string status, int window, out int ms, out string state)
+        {
+            ms = 0;
+            state = null;
+            if (!run.Audio) return null;
+            if (UnsafeCapture(status)) { state = "discarded"; return null; }
+            return replay.Sound(run.SoundStart, window, out ms, out state);
+        }
+
+        private object ObserveAfter() => explorer.Execute(new JObject { ["op"] = "observe" });
+
         private bool IsPending(Job job)
         {
             lock (gate) return pending == job;
@@ -114,12 +128,6 @@ namespace OuterWildsMCP
         {
             var req = job.Request;
             var pad = explorer.controls;
-            // If a stalled frame outlives the bridge reservation, never start another step.
-            if (!IsPending(job))
-            {
-                pad.Abort();
-                return true;
-            }
             bool series = req["steps"] != null;
             int width = (int?)req["width"] ?? 0;
             if (run.Signals != null && pad.Owned && pad.CanCapture && !PlayerState.IsDead())
@@ -159,12 +167,10 @@ namespace OuterWildsMCP
                 if ((string)req["action"] == "advance_until" && status == "input_sent") status = "timeout";
             }
             int elapsed = series ? run.Elapsed : pad.Elapsed;
-            int audioMs = 0;
-            string audioStatus = (bool?)req["audio"] == true ? "unavailable" : null;
-            string wav = audioStatus != null ? replay.Sound(run.SoundStart, pad.Transition == null ? run.Duration : Math.Max(elapsed, run.Duration), out audioMs, out audioStatus) : null;
-            bool unsafeView = status == "interrupted" || status == "scene_changed" || status == "transition_timeout";
-            if (unsafeView) { wav = null; run.Frames.Clear(); if (audioStatus != null) audioStatus = "discarded"; }
-            var after = explorer.Execute(new JObject { ["op"] = "observe" });
+            bool unsafeView = UnsafeCapture(status);
+            string wav = Sound(run, status, Math.Max(elapsed, run.Duration), out int audioMs, out string audioStatus);
+            if (unsafeView) run.Frames.Clear();
+            var after = ObserveAfter();
             bool burst = (string)req["action"] == "burst";
             if (burst || (string)req["action"] == "photo")
             {

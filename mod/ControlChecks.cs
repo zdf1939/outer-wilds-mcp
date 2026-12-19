@@ -10,6 +10,7 @@ namespace OuterWildsMCP
     {
         private PauseMenuManager pauseMenu;
         internal string PauseToken { get; private set; }
+        private bool watchingMenu;
         private bool strict, wasSeated, wasMap;
         private bool pendingUnbuckle, wasLanded, wasFlying;
         internal int? CockpitReadyMs { get; private set; }
@@ -58,7 +59,9 @@ namespace OuterWildsMCP
 
         private void CheckMenu()
         {
-            if (PauseToken != null && !OwnMenu()) PauseToken = null;
+            if (!watchingMenu) return;
+            if (ManualMenuInput()) HandOff("manual_input");
+            else if (PauseToken != null && !OwnMenu()) HandOff("menu");
         }
 
         private object Pause()
@@ -78,6 +81,7 @@ namespace OuterWildsMCP
                 if (held) Hold();
                 return new { status = "unavailable" };
             }
+            watchingMenu = true;
             return null;
         }
 
@@ -87,6 +91,7 @@ namespace OuterWildsMCP
             if (PauseToken == null || given != PauseToken)
                 return new { status = "stale", token_reason = "menu_changed" };
             PauseToken = null;
+            watchingMenu = false;
             Field<Menu>(pauseMenu, "_pauseMenu").EnableMenu(false);
             return null;
         }
@@ -96,7 +101,12 @@ namespace OuterWildsMCP
             // ChangeInputMode and RestorePreviousInputs land on the next input update.
             if (opening)
             {
-                if (!OwnMenu()) return new { status = "menu_changed" };
+                CheckMenu();
+                if (!watchingMenu || !OwnMenu())
+                {
+                    watchingMenu = false;
+                    return new { status = "menu_changed" };
+                }
                 PauseToken = Guid.NewGuid().ToString("N");
                 return new { status = "ok", action = "pause" };
             }

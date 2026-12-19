@@ -57,8 +57,12 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
 
             listed = (await rpc("tools/list"))["tools"]
             self.assertEqual([t["name"] for t in listed], [t.name for t in await server.mcp.list_tools()])
-            self.assertEqual(len(listed), 29)
+            self.assertEqual(len(listed), 21)
             info = {tool["name"]: tool for tool in listed}
+            menu = info["menu"]
+            self.assertEqual(menu["inputSchema"]["properties"]["action"]["enum"], ["start", "resume", "acknowledge", "pause", "meditate"])
+            self.assertTrue(menu["annotations"]["destructiveHint"])
+            self.assertIn("token", menu["inputSchema"]["required"])
             self.assertEqual(info["get_recording"]["_meta"]["ui"]["resourceUri"], server.PLAYER)
             view = (await rpc("resources/read", uri=server.PLAYER))["contents"][0]
             self.assertEqual(view["mimeType"], "text/html;profile=mcp-app")
@@ -67,7 +71,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             # A prior authorized request must not authenticate another.
             self.assertEqual((await client.post("/mcp", json=init)).status_code, 401)
             with tempfile.TemporaryDirectory() as tmp, patch.object(receipts, "DB", Path(tmp) / "test.db"), \
-                    patch.object(server, "exchange") as game:
+                    patch.object(server, "receipt_scope", return_value="a"*64), patch.object(server, "exchange") as game:
                 game.return_value = dict(status="ok", stage="title", bridge_version=server.VERSION)
                 s = (await rpc("tools/call", name="status", arguments={}))["structuredContent"]
                 self.assertTrue(s["game_ready"])
@@ -84,15 +88,34 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
                 game.reset_mock()
                 bad = await rpc("tools/call", name="observe", arguments={"hidden": True})
                 self.assertTrue(bad["isError"])
+                for name, fields in [
+                    ("act", dict(action="move", forward=True)),
+                    ("act", dict(action="move", forward="1")),
+                    ("act", dict(action="burst", burst={"launch": 1})),
+                    ("act", dict(action="wait", hold_after="false")),
+                    ("dialogue", dict(action="choose", option=True)),
+                    ("sequence", dict(steps=[dict(action="move", duration_ms=200, forward=True)])),
+                    ("sequence", dict(steps=[dict(action="move", duration_ms="200")])),
+                    ("explore", dict(action="move", forward=True)),
+                ]:
+                    with self.subTest(name=name, fields=fields):
+                        bad = await rpc("tools/call", name=name, arguments=dict(token="a"*32, **fields))
+                        self.assertTrue(bad["isError"])
                 game.assert_not_called()
                 game.return_value = dict(status="input_sent", action="move", jpeg="AAEC",
                                          displacement_m=1.5, after={"status": "ok", "token": "c" * 32})
                 args = dict(action="move", token="b" * 32, forward=1.0, width=640, request_id=str(uuid4()))
-                r = await rpc("tools/call", name="explore", arguments=args)
+                r = await rpc("tools/call", name="act", arguments=args)
                 self.assertFalse(r["isError"])
                 self.assertEqual(r["content"][1]["mimeType"], "image/jpeg")
                 self.assertNotIn("jpeg", r["structuredContent"])
                 self.assertIn("token", r["structuredContent"]["after"])
+                # Old hosts can still use cached names, with schema and idempotency intact.
+                old = await rpc("tools/call", name="explore", arguments=args)
+                self.assertTrue(old["structuredContent"]["replayed"])
+                for extra in ({"forward": "1"}, {"force": True}, {"action": "match"}):
+                    bad = await rpc("tools/call", name="explore", arguments={**args, **extra})
+                    self.assertTrue(bad["isError"])
                 # One intent across HTTP, direct tool dispatch and receipt lookup.
                 replay = await server.explore(**args)
                 self.assertTrue(replay.structuredContent["replayed"])
@@ -123,13 +146,24 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ReadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_observe_preserves_scene_when_capture_is_forbidden(self):
+        for state in (dict(status="title", expedition={"action": "resume"}),
+                      dict(status="ok", pause_token="x", can_meditate=True), dict(status="loading")):
+            with patch.object(server, "exchange", side_effect=lambda req: dict(status="no_game_view", state=state)):
+                r = await server.observe(width=720)
+                self.assertEqual(r.structuredContent, dict(state, view_status="no_game_view"))
+                self.assertEqual(len(r.content), 1)
+                old = await server.view_screen()
+                self.assertEqual(old.structuredContent, dict(status="no_game_view", state=state))
+
     async def test_view_preserves_notices_but_never_duplicates_image(self):
         value = dict(status="ok", jpeg="AAEC", state={"status": "ok", "mode": "Character"},
                      notifications=[{"source": "game_trigger"}])
         with patch.object(server, "exchange", return_value=value):
-            frame = await server.view_screen()
+            frame = await server.observe(width=960)
         self.assertEqual(len(frame.content), 2)
         self.assertEqual(frame.structuredContent["mode"], "Character")
+        self.assertEqual(frame.structuredContent["view_status"], "ok")
         self.assertEqual(frame.structuredContent["notifications"][0]["source"], "game_trigger")
         self.assertNotIn("AAEC", frame.content[0].text)
 
@@ -141,4 +175,4 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_lookup_without_authentication_material(self):
         with patch.object(server, "KEY", Path(__file__).with_suffix(".missing")):
-            self.assertEqual((await server.observe())["status"], "not_installed")
+            self.assertEqual((await server.observe()).structuredContent["status"], "not_installed")

@@ -4,6 +4,7 @@ import hmac
 import json
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -18,9 +19,107 @@ sys.path.insert(0, str(ROOT))
 import server
 import receipts
 
-READ_TOOLS = {"status", "observe", "view_screen", "get_changes", "get_ship_log", "get_action", "get_achievements", "replay_recent", "get_last_moments", "get_recording", "read_recording", "recent_actions", "resume_context", "get_memory", "list_memories"}
-WRITE_TOOLS = {"start_expedition", "dialogue", "explore", "pilot", "scout", "look_at",
-               "sequence", "advance_until", "pause_game", "listen", "dialogue_until_choice", "start_recording", "stop_recording", "save_memory"}
+READ_TOOLS = {"status", "observe", "get_changes", "get_ship_log", "get_action", "get_achievements",
+              "replay", "get_recording", "read_recording", "recent_actions", "resume_context", "get_memory", "list_memories"}
+WRITE_TOOLS = {"menu", "dialogue", "act", "look_at", "sequence", "start_recording", "stop_recording", "save_memory"}
+
+
+class ActionTests(unittest.IsolatedAsyncioTestCase):
+    token = "a" * 32
+
+    async def test_discovery_and_dispatch(self):
+        import service
+        tools = {t.name: t for t in await server.mcp.list_tools()}
+        self.assertEqual(set(tools), service.TOOLS)
+        self.assertTrue(set(tools).isdisjoint(server.LEGACY))
+        self.assertEqual(len(tools), 21)
+        expected = set(server.get_args(server.Explore) + server.get_args(server.Pilot) + server.get_args(server.Scout))
+        self.assertEqual(set(tools["act"].inputSchema["properties"]["action"]["enum"]), expected | {"unequip"})
+        for tool in tools.values():
+            self.assertFalse(tool.inputSchema["additionalProperties"])
+            self.assertEqual(tool.annotations.readOnlyHint, tool.name in READ_TOOLS)
+
+    async def test_aliases_preserve_wire_intents(self):
+        for name, args, old, original in [
+            ("act", dict(action="move", forward=.6), "explore", dict(action="move", forward=.6)),
+            ("act", dict(action="steer", up=1), "pilot", dict(action="steer", up=1)),
+            ("act", dict(action="burst", burst={"launch": True}), "scout", dict(action="burst", launch=True)),
+            ("sequence", dict(listen_ms=4000), "listen", dict(duration_ms=4000)),
+            ("sequence", dict(event="matched"), "advance_until", dict(event="matched")),
+            ("dialogue", dict(action="read", audio=True), "dialogue_until_choice", dict(audio=True)),
+            ("menu", dict(screen="title", action="resume"), "start_expedition", dict(action="resume")),
+            ("menu", dict(screen="pause", action="meditate"), "pause_game", dict(action="meditate")),
+        ]:
+            with self.subTest(name=name, old=old), patch.object(server, "write", return_value={"status":"ok"}) as send:
+                await server.mcp.call_tool(name, dict(token=self.token, **args))
+                await server.mcp.call_tool(old, dict(token=self.token, **original))
+                a, b = send.await_args_list
+                self.assertEqual(a, b)
+
+    async def test_reject_before_dispatch(self):
+        with patch.object(server, "write") as send:
+            for name, args in [
+                *((name, dict(action="match", forward=.5)) for name in ("act", "pilot", "explore")),
+                ("act", dict(action="photo", burst={"launch": True})),
+                ("act", dict(action="unequip")), ("act", dict(action="cancel", expect_tool="probe")),
+                ("act", dict(action="burst", burst={"max_photos": 9})),
+                ("sequence", dict(steps=[dict(action="match", duration_ms=300, turn=.4)])),
+                ("sequence", dict(steps=[dict(action="move")])),
+                ("sequence", dict(steps=[dict(action="wait", duration_ms=5900), dict(action="scope")])),
+                ("sequence", dict(steps=[dict(action="unequip", expect_tool="translator")])),
+                ("sequence", dict(steps=[dict(action="meditate", duration_ms=100)])),
+                ("sequence", dict(event="grounded", listen_ms=2200)), ("sequence", {}),
+                ("sequence", dict(event="blocked")), ("sequence", dict(event="landed", stop_on="dialogue")),
+                ("sequence", dict(listen_ms=3000, timeout_ms=4000)), ("sequence", dict(listen_ms=3000, frames=3)),
+                ("menu", dict(screen="title", action="meditate")), ("menu", dict(screen="pause", action="start")),
+                ("dialogue", dict(action="read", option=1)), ("dialogue", dict(action="advance", max_pages=4))
+            ]:
+                with self.subTest(name=name, args=args), self.assertRaises(Exception):
+                    await server.mcp.call_tool(name, dict(token=self.token, **args))
+            send.assert_not_called()
+
+    async def test_mixed_steps_share_capture(self):
+        steps = [dict(action="move", duration_ms=2000, forward=.6),
+                 dict(action="unequip", expect_tool="signalscope"),
+                 dict(action="move", duration_ms=3000, forward=.6)]
+        with patch.object(server, "write", return_value=dict(status="ok")) as send:
+            await server.mcp.call_tool("sequence", dict(token=self.token, steps=steps, frames=5, audio=True))
+            send.assert_awaited_once()
+            args = send.await_args.kwargs
+            self.assertEqual(args["steps"][1], dict(group="explore", duration_ms=350, **steps[1]))
+            self.assertEqual(args["frames"], 5)
+            self.assertTrue(args["audio"])
+
+    def test_native_plan_parity_and_guards(self):
+        # Compile the actual C# plan validator without game or test-specific stubs.
+        script = """
+$ErrorActionPreference='Stop'
+$refs=@((Get-ChildItem "$PSHOME/ref/*.dll").FullName) + "$PSHOME/Newtonsoft.Json.dll"
+$src=(Get-Content -Raw mod/InputPlan.cs).Replace('internal ', 'public ')
+Add-Type -TypeDefinition $src -ReferencedAssemblies $refs -CompilerOptions '/nowarn:1701,1702'
+foreach($line in [Console]::In.ReadToEnd().Split([char]10)){
+ if(!$line.Trim()){continue}
+ $r=[Newtonsoft.Json.Linq.JObject]::Parse($line)
+ $steps=[OuterWildsMCP.InputPlan]::Prepare($r,$r['steps'],1)
+ if($null -eq $steps){"rejected";continue}
+ if($r['steps'][0]['token']){throw 'source mutated'}
+ if($steps[0]['hold_after'].Value -or !$steps[1]['hold_after'].Value -or !$steps[0]['strict'].Value){throw 'step flags'}
+ "ok"
+}
+"""
+        step = dict(group="explore", action="wait", duration_ms=300)
+        def plan(steps, **kw):
+            return json.dumps(dict({"action": "sequence", "hold_after": True, "token": self.token,
+                                    "steps": steps}, **kw))
+        valid = [plan([server.Step(action=a, duration_ms=300, expect_tool="probe" if a == "unequip" else None).command(),
+                       step]) for a in server.get_args(server.StepAction)]
+        invalid = [plan([step, dict(step, action=a)]) for a in ("meditate_menu", "cancel", "primary", "unequip")]
+        invalid += [plan([dict(step, action="move", forward=True)]), plan([dict(step, duration_ms="300")]),
+                    plan([dict(step, action="match", forward=1)]), plan([step]*9),
+                    plan([dict(step, duration_ms=6001)]), plan([step], action="listen", audio=True)]
+        rows = subprocess.check_output(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+            cwd=ROOT, input="\n".join(valid + invalid), timeout=30, encoding="utf-8").splitlines()
+        self.assertEqual(rows, ["ok"]*len(valid) + ["rejected"]*len(invalid))
 
 
 class BridgeTests(unittest.TestCase):
@@ -68,6 +167,8 @@ class BridgeTests(unittest.TestCase):
 
 
 class ReceiptTests(unittest.TestCase):
+    scope = 'a' * 64
+
     def setUp(self):
         temp = self.enterContext(tempfile.TemporaryDirectory())
         self.db = Path(temp) / "receipts.db"
@@ -76,15 +177,15 @@ class ReceiptTests(unittest.TestCase):
 
     def test_replay_and_conflict(self):
         send = Mock(return_value={"status": "input_sent", "after": {"held": True, "dialogue": "private text"}})
-        result = receipts.run(None, self.request, send)
+        result = receipts.run(None, self.request, send, scope=self.scope)
         self.assertFalse(result["replayed"])
         rid = UUID(result["request_id"])
         for request_id in (None, rid):
-            replay = receipts.run(request_id, self.request, send)
+            replay = receipts.run(request_id, self.request, send, scope=self.scope)
             self.assertTrue(replay["replayed"])
-            self.assertEqual(replay, receipts.lookup(rid))
+            self.assertEqual(replay, receipts.lookup(rid, scope=self.scope))
             self.assertEqual(replay["observed"], {"held": True})
-        other = receipts.run(rid, dict(self.request, action="move"), send)
+        other = receipts.run(rid, dict(self.request, action="move"), send, scope=self.scope)
         self.assertEqual(other["status"], "request_id_conflict")
         self.assertNotIn(b"private text", self.db.read_bytes())
         self.assertNotIn(b"b" * 32, self.db.read_bytes())
@@ -98,8 +199,8 @@ class ReceiptTests(unittest.TestCase):
             "after": {"pause_token": "private", "translation": "private", "held": True},
             "frames": [{"ms": 10, "jpeg": "private"}], "wav": "private"
         })
-        first = receipts.run(None, req, send)
-        replay = receipts.run(None, req, send)
+        first = receipts.run(None, req, send, scope=self.scope)
+        replay = receipts.run(None, req, send, scope=self.scope)
         self.assertEqual(first["request_id"], replay["request_id"])
         self.assertEqual(replay["stopped_on"], "prompt")
         self.assertEqual(replay["steps"], [dict(action="move", status="event_reached", elapsed_ms=231)])
@@ -113,8 +214,8 @@ class ReceiptTests(unittest.TestCase):
                 "action": action, "status": "choice", field: 2, "pages": [{"text": "private"}],
                 "after": {"dialogue": {"token": "private"}}, "frames": [{"jpeg": "private"}], "wav": "private",
             })
-            receipts.run(None, req, send)
-            duplicate = receipts.run(None, req, send)
+            receipts.run(None, req, send, scope=self.scope)
+            duplicate = receipts.run(None, req, send, scope=self.scope)
             send.assert_called_once()
             self.assertTrue(duplicate["replayed"])
             self.assertEqual(duplicate[field], 2)
@@ -125,25 +226,96 @@ class ReceiptTests(unittest.TestCase):
         photo = "f" * 32
         req = dict(op="save", memory_id=photo, title="private title", note="private note")
         send = Mock(return_value=dict(status="saved", memory_id=photo, note="private note", jpeg="private image"))
-        receipts.run(rid, req, send)
-        send.assert_called_once_with({**req, "intent_id": str(rid)})
+        receipts.run(rid, req, send, scope=self.scope)
+        send.assert_called_once_with({**req, "intent_id": str(rid), "receipt_scope": self.scope})
         self.assertNotIn("intent_id", req)
-        self.assertEqual(receipts.run(rid, req, self.fail)["memory_id"], photo)
+        self.assertEqual(receipts.run(rid, req, self.fail, scope=self.scope)["memory_id"], photo)
         self.assertNotIn(b"private", self.db.read_bytes())
 
     def test_intent_survives_crash_and_concurrent_call(self):
         rid = uuid4()
         def crash(request):
-            self.assertEqual(receipts.lookup(rid)["status"], "uncertain")
-            self.assertEqual(receipts.run(rid, request, self.fail)["status"], "uncertain")
+            self.assertEqual(receipts.lookup(rid, scope=self.scope)["status"], "uncertain")
+            self.assertEqual(receipts.run(rid, request, self.fail, scope=self.scope)["status"], "uncertain")
             raise KeyboardInterrupt()
         with self.assertRaises(KeyboardInterrupt):
-            receipts.run(rid, self.request, crash)
-        self.assertEqual(receipts.run(rid, self.request, self.fail)["status"], "uncertain")
-        self.assertEqual(receipts.lookup(uuid4())["status"], "not_found")
+            receipts.run(rid, self.request, crash, scope=self.scope)
+        self.assertEqual(receipts.run(rid, self.request, self.fail, scope=self.scope)["status"], "uncertain")
+        self.assertEqual(receipts.lookup(uuid4(), scope=self.scope)["status"], "not_found")
+
+    def test_profile_scope_is_checked_on_lookup_and_replay(self):
+        rid = uuid4()
+        other = "f" * 64
+        send = Mock(side_effect=[{"status": "submitted", "option": 2}, {"status": "stale"}])
+        receipts.run(rid, self.request, send, scope=self.scope)
+        self.assertEqual(receipts.lookup(rid, scope=other)["status"], "not_found")
+        self.assertEqual(receipts.run(rid, self.request, send, scope=other)["status"], "stale")
+        self.assertEqual(receipts.lookup(rid, scope=self.scope)["option"], 2)
+        self.assertNotIn("option", receipts.lookup(rid, scope=other))
+
+    def test_legacy_unattributed_reservation_is_not_disclosed_or_resent(self):
+        rid = uuid4()
+        db = receipts.connect()
+        db.execute("INSERT INTO actions VALUES (?,?,?)", (str(rid), "old", '{"status":"submitted","option":2}'))
+        db.close()
+        self.assertEqual(receipts.lookup(rid, scope=self.scope)["status"], "not_found")
+        self.assertEqual(receipts.run(rid, self.request, self.fail, scope=self.scope),
+                         {"status": "legacy_request", "request_id": str(rid), "dispatched": False})
+
+    def test_only_definitely_unsent_attempts_can_retry(self):
+        req = {"op": "record", "action": "stop", "recording_id": "c"*32}
+        for status in ("offline", "version_mismatch", "profile_changed", "game_unresponsive",
+                       "unknown", "unverified_reply", "game_error", "encoding"):
+            rid = uuid4()
+            send = Mock(side_effect=[dict(status=status), dict(status="encoding")])
+            first = receipts.run(rid, req, send, scope=self.scope)
+            second = receipts.run(rid, req, send, scope=self.scope)
+            retryable = status in ("offline", "version_mismatch", "profile_changed", "game_unresponsive")
+            self.assertEqual(first.get("dispatched") is False, retryable)
+            self.assertEqual(second["status"], "encoding" if retryable else status)
+            self.assertEqual(send.call_count, 2 if retryable else 1)
+
+    def test_album_edits_can_revert_without_duplicating_frames(self):
+        req = dict(op="save", memory_id="a"*32, frame_ms=None)
+        send = Mock(return_value={"status": "saved"})
+        edits = [receipts.run(None, dict(req, title=title), send, scope=self.scope)
+                 for title in ("A", "B", "A", "A")]
+        self.assertEqual([c.args[0]["title"] for c in send.call_args_list], ["A", "B", "A"])
+        self.assertNotEqual(edits[0]["request_id"], edits[2]["request_id"])
+        self.assertTrue(edits[-1]["replayed"])
+        for title in ("A", "B", "A"):
+            last = receipts.run(None, dict(req, frame_ms=100, title=title), send, scope=self.scope)
+        self.assertTrue(last["replayed"])
+        self.assertEqual(send.call_count, 5)
+
+    def test_frame_requested_before_encoding_can_be_saved_once_ready(self):
+        req = dict(op="save", memory_id="a"*32, frame_ms=10)
+        send = Mock(side_effect=[{"status": "not_found"}, {"status": "saved", "memory_id": "b"*32}])
+        first, saved, replay = [receipts.run(None, req, send, scope=self.scope) for _ in range(3)]
+        self.assertFalse(first["dispatched"])
+        self.assertEqual(first["request_id"], saved["request_id"])
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["memory_id"], "b"*32)
+        self.assertEqual(send.call_count, 2)
 
 
 class StdioTests(unittest.IsolatedAsyncioTestCase):
+    async def test_scope_comes_only_from_live_bridge(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(receipts, "DB", Path(tmp) / "qa.db"), \
+                patch.object(server, "exchange") as game:
+            rid = uuid4()
+            game.side_effect = [dict(status="offline"), dict(status="ok", scope="a"*64),
+                                dict(status="encoding"), dict(status="ok", scope="b"*64),
+                                dict(status="ok", scope="a"*64), dict(status="ok", scope="bad")]
+            self.assertFalse((await server.stop_recording("c"*32, rid))["dispatched"])
+            result = await server.stop_recording("c"*32, rid)
+            self.assertEqual(result["status"], "encoding")
+            self.assertNotIn("scope", str(result))
+            self.assertEqual(game.call_args_list[2].args[0]["receipt_scope"], "a"*64)
+            self.assertEqual((await server.get_action(rid))["status"], "not_found")
+            self.assertEqual((await server.get_action(rid))["status"], "encoding")
+            self.assertEqual((await server.get_action(rid))["status"], "profile_unavailable")
+
     async def test_aim_pixel_or_relative_angles_never_mix(self):
         with patch.object(server, "write", return_value={"status": "aligned", "aim_error_deg": 0.2}) as send:
             for args, expected in (
@@ -254,7 +426,7 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_recording_retries_keep_id_without_live_token(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(receipts, "DB", Path(tmp) / "rec.db"), \
-                patch.object(server, "exchange") as game:
+                patch.object(server, "receipt_scope", return_value="a"*64), patch.object(server, "exchange") as game:
             take = "c" * 32
             game.return_value = dict(status="recording", recording_id=take, after={"token":"b"*32})
             request = uuid4()
@@ -282,6 +454,22 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(send.await_args.kwargs["action"], "resume_menu")
             self.assertEqual(result.structuredContent["token_reason"], "menu_changed")
             self.assertFalse(result.structuredContent["after"]["held"])
+
+    async def test_meditation_is_a_single_menu_intent(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(receipts, "DB", Path(tmp) / "qa.db"), \
+                patch.object(server, "receipt_scope", return_value="a"*64), patch.object(server, "exchange") as game:
+            rid = uuid4()
+            game.return_value = dict(status="meditating", action="meditate", after={"status": "dead"})
+            result = await server.pause_game("meditate", "d"*32, rid)
+            self.assertEqual(result.structuredContent["status"], "meditating")
+            self.assertEqual(game.call_args.args[0], dict(op="input", action="meditate_menu",
+                group="menu", token="d"*32, intent_id=str(rid), receipt_scope="a"*64))
+            again = await server.pause_game("meditate", "d"*32, rid)
+            self.assertTrue(again.structuredContent["replayed"])
+            self.assertNotIn("after", again.structuredContent)
+            conflict = await server.pause_game("resume", "d"*32, rid)
+            self.assertEqual(conflict.structuredContent["status"], "request_id_conflict")
+            game.assert_called_once()
 
     async def test_tool_contract_and_invalid_calls(self):
         params = StdioServerParameters(command=sys.executable, args=[str(ROOT / "server.py")])
@@ -352,6 +540,9 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
                     ("look_at", {"token": "a"*32, "up_deg": 5, "motion": "smooth", "duration_ms": 499}),
                     ("look_at", {"token": "a"*32, "up_deg": 5, "frames": 3, "width": None}),
                     ("pause_game", {"token": "a"*32, "action": "quit"}),
+                    ("pause_game", {"action": "meditate"}),
+                    ("pause_game", {"token": "a"*32, "action": "meditate", "force": True}),
+                    ("explore", {"token": "a"*32, "action": "meditate"}),
                     ("scout", {"token": "a" * 32, "action": "warp"}),
                     ("start_expedition", {"token": "a" * 32, "action": "reset"}),
                     ("view_screen", {"width": 5000}),

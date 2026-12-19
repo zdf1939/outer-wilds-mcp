@@ -163,8 +163,9 @@ namespace OuterWildsMCP
             var translated = blocked ? null : CurrentTranslation(out page);
             return new {
                 status = "ok", cursor, paused, waking, token, held = controls.Held,
+                available_actions = controls.AvailableActions(token),
                 hold_seconds_left = controls.HoldSeconds, token_seconds_left = controls.TokenSeconds,
-                pause_token = controls.PauseToken,
+                pause_token = controls.PauseToken, can_meditate = controls.CanMeditate,
                 campfire_clock = blocked ? null : CampfireClock(),
                 mode = OWInput.GetInputMode().ToString(),
                 language = TextTranslation.Get().GetLanguage().ToString(),

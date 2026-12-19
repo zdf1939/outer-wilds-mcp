@@ -31,11 +31,18 @@ namespace OuterWildsMCP
             seenFlight = !launch;
             pressedShot = false;
             nextShot = 0;
+            BeginPhotos(photoLimit, photoWidth);
+            return true;
+        }
+
+        private void BeginPhotos(int limit, int width)
+        {
+            photoLimit = limit;
+            photoWidth = width;
             Taken = 0;
             Photos = new JArray();
             launcher = flight.Launcher;
             launcher.OnTakeSnapshot += OnPhoto;
-            return true;
         }
 
         internal void ClearPhotos() { Photos = null; }

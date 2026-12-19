@@ -1,5 +1,3 @@
-using System;
-using System.Collections;
 using Newtonsoft.Json.Linq;
 using UnityEngine;
 
@@ -7,7 +5,7 @@ namespace OuterWildsMCP
 {
     public sealed partial class Bridge
     {
-        private sealed class Reading
+        private sealed class Reading : ActionRun
         {
             internal CharacterDialogueTree Tree;
             internal JObject Reply;
@@ -16,7 +14,6 @@ namespace OuterWildsMCP
             internal OWScene Scene;
             internal float Started, Ended;
             internal bool Batch => Limit > 0;
-            internal long SoundStart;
         }
 
         private void StartDialogue(Job job)
@@ -34,7 +31,6 @@ namespace OuterWildsMCP
             if (!reading && (string)reply["status"] != "submitted") { Complete(job, reply); return; }
             var run = new Reading {
                 Tree = explorer.conversation.SubmittedTree, Reply = reply, Limit = limit,
-                SoundStart = replay.BeginSound(explorer.controls),
                 Revision = explorer.controls.Handoffs, Started = Time.realtimeSinceStartup,
                 Scene = LoadManager.GetCurrentScene()
             };
@@ -42,36 +38,26 @@ namespace OuterWildsMCP
             {
                 run.Reply = new JObject { ["action"] = "read", ["pages"] = run.Pages };
             }
-            StartCoroutine(ReadPages(job, run));
+            RunAction(job, run, () => AdvanceDialogue(job, run));
         }
 
-        private IEnumerator ReadPages(Job job, Reading run)
+        private bool AdvanceDialogue(Job job, Reading run)
         {
-            var end = new WaitForEndOfFrame();
-            while (true)
+            string result = ReadFrame(job, run);
+            if (result == null) return false;
+            run.Reply["status"] = result;
+            run.Reply["elapsed_ms"] = Mathf.RoundToInt((Time.realtimeSinceStartup - run.Started) * 1000);
+            if (run.Batch) run.Reply["page_count"] = run.Pages.Count;
+            if (run.Audio)
             {
-                yield return end;
-                if (!IsPending(job)) { explorer.controls.Abort(); break; }
-                try
-                {
-                    string result = ReadFrame(job, run);
-                    if (result == null) continue;
-                    run.Reply["status"] = result;
-                    run.Reply["elapsed_ms"] = Mathf.RoundToInt((Time.realtimeSinceStartup - run.Started) * 1000);
-                    if (run.Batch) run.Reply["page_count"] = run.Pages.Count;
-                    if ((bool?)job.Request["audio"] == true && result != "interrupted" && result != "scene_changed")
-                    {
-                        run.Reply["wav"] = replay.Sound(run.SoundStart, 10000, out int ms, out string state);
-                        run.Reply["audio_ms"] = ms;
-                        run.Reply["audio_status"] = state;
-                    }
-                    if (!run.Batch) run.Reply["in_conversation"] = run.Tree && run.Tree.InConversation();
-                    run.Reply["after"] = JObject.FromObject(explorer.Execute(new JObject { ["op"] = "observe" }));
-                    Complete(job, run.Reply);
-                }
-                catch (Exception error) { explorer.controls.Abort(); Failed(job, error); }
-                break;
+                run.Reply["wav"] = Sound(run, result, 10000, out int ms, out string state);
+                run.Reply["audio_ms"] = ms;
+                run.Reply["audio_status"] = state;
             }
+            if (!run.Batch) run.Reply["in_conversation"] = run.Tree && run.Tree.InConversation();
+            run.Reply["after"] = JObject.FromObject(ObserveAfter());
+            Complete(job, run.Reply);
+            return true;
         }
 
         private string ReadFrame(Job job, Reading run)

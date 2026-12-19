@@ -18,9 +18,10 @@ import tunnel
 
 BASE = PRIVATE.parent
 VERSION = json.loads((BASE / "mod/manifest.json").read_text(encoding="utf-8"))["version"]
-TOOLS = {"status", "observe", "view_screen", "get_action", "get_ship_log", "get_changes",
-         "get_achievements", "replay_recent", "get_last_moments", "get_recording", "read_recording", "recent_actions", "resume_context", "get_memory", "list_memories", "start_expedition", "dialogue", "look_at", "explore", "pilot", "scout",
-         "sequence", "advance_until", "pause_game", "listen", "dialogue_until_choice", "start_recording", "stop_recording", "save_memory"}
+TOOLS = {"status", "observe", "get_action", "get_ship_log", "get_changes", "get_achievements",
+         "replay", "get_recording", "read_recording", "recent_actions", "resume_context", "get_memory",
+         "list_memories", "menu", "dialogue", "look_at", "act", "sequence", "start_recording",
+         "stop_recording", "save_memory"}
 
 
 def request(method, params):

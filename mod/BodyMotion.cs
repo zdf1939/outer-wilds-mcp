@@ -23,7 +23,9 @@ namespace OuterWildsMCP
         internal bool Truncated { get; private set; }
         internal float Start { get; set; }
         internal double MaxDown => Math.Round(peakDown, 2);
-        private static bool Foot => OWInput.GetInputMode() == InputMode.Character && !PlayerState.AtFlightConsole();
+        private static bool Foot => !PlayerState.AtFlightConsole() &&
+            (OWInput.GetInputMode() == InputMode.Character || OWInput.GetInputMode() == InputMode.ScopeZoom);
+        private bool hasField;
 
         internal void Reset()
         {
@@ -42,6 +44,7 @@ namespace OuterWildsMCP
             var body = Locator.GetPlayerBody();
             if (!c || !body) return false;
             var detector = Locator.GetPlayerForceDetector();
+            hasField = detector != null;
             field = detector ? detector.GetForceAcceleration() : Vector3.zero;
             grounded = c.IsGrounded();
             if (player != c)
@@ -153,9 +156,24 @@ namespace OuterWildsMCP
             events.Add(JObject.FromObject(new { ms = Mathf.RoundToInt((Time.realtimeSinceStartup - Start) * 1000), kind, detail }));
         }
 
+        // Check before the first input and while moving. A missing sensor is not
+        // evidence that a requested stop condition has not happened.
+        internal string Missing(Func<string, bool> wants)
+        {
+            if (!armed)
+                return wants("airborne") || wants("blocked") || wants("gravity_changed") ||
+                    wants("damaged") || wants("grounded") ? "body_motion_unavailable" : null;
+            if (wants("damaged") && !resources) return "health_unavailable";
+            if (wants("gravity_changed") && !hasField) return "gravity_unavailable";
+            if (wants("blocked") && pushing && grounded && !support) return "surface_unavailable";
+            return null;
+        }
+
         internal string Sample(Func<string, bool> shouldStop)
         {
-            if (!armed || !Measure()) return null;
+            armed = armed && Measure();
+            string missing = Missing(shouldStop);
+            if (!armed || missing != null) return missing;
             float now = Time.time;
             string hit = null;
             if (resources)

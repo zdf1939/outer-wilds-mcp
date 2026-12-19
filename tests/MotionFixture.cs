@@ -40,8 +40,12 @@ namespace UnityEngine
     }
 }
 
-internal enum InputMode { Character }
-internal static class OWInput { public static InputMode GetInputMode() => InputMode.Character; }
+internal enum InputMode { Character, ScopeZoom, ShipCockpit }
+internal static class OWInput
+{
+    public static InputMode Mode;
+    public static InputMode GetInputMode() => Mode;
+}
 internal static class PlayerState
 {
     public static bool AtFlightConsole() => false;
@@ -121,6 +125,21 @@ public static class MotionFixture
         result["intent"] = m.Events[0]["detail"]["intentional"];
         Next(8);
         result["lost"] = JObject.FromObject(m.Read());
+        OWInput.Mode = InputMode.ScopeZoom;
+        m.Reset();
+        p.OnFloor = true;
+        m.Begin(new JObject { ["action"]="move", ["forward"]=1 }, false);
+        Next(.01f);
+        result["zoomWall"] = Next(.48f);
+        p.OnFloor = false;
+        Next(.01f);
+        result["zoomFall"] = Next(.11f);
+        OWInput.Mode = InputMode.ShipCockpit;
+        result["lostMode"] = Next(.01f);
+        m.Begin(new JObject { ["action"]="wait" }, false);
+        result["missing"] = m.Missing(name => name == "damaged");
+        result["ship"] = m.Missing(name => name == "landed");
+        OWInput.Mode = InputMode.Character;
         return result;
     }
 }

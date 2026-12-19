@@ -1,6 +1,6 @@
 # Outer Wilds MCP
 
-[简体中文](README.zh-CN.md) · [MIT](LICENSE) · Windows · Steam · v0.13.0
+[简体中文](README.zh-CN.md) · [MIT](LICENSE) · Windows · Steam · v0.16.0
 
 Explore **Outer Wilds** with an MCP client. An agent can look through the player's camera, listen to the game, work the signalscope, pilot the ship and take photos with the Little Scout. It can use the entries you have uncovered in the ship log to decide where to look next.
 
@@ -13,7 +13,7 @@ Try a first session with a narrow request.
 ## Install on Windows
 
 1. Install the Steam edition of Outer Wilds, launch it once, quit and let Steam Cloud finish. Use an unmodified game installation. Allow space for another copy of the game plus recordings.
-2. Install PowerShell 7.4+ and Python 3.11+ with `python` on PATH. Download the [source ZIP](https://github.com/zdf1939/outer-wilds-mcp/archive/refs/tags/v0.13.0.zip) or clone the repository into a writable local folder.
+2. Install PowerShell 7.4+ and Python 3.11+ with `python` on PATH. Download the [source ZIP](https://github.com/zdf1939/outer-wilds-mcp/archive/refs/tags/v0.16.0.zip) or clone the repository into a writable local folder.
 3. Review [install.ps1](install.ps1). From the extracted folder, with the game closed, run the installer. It downloads and verifies OWML 2.16.3, creates a virtual environment, copies the game into `.runtime/game` and compiles the C# bridge against your local assemblies.
 
 ```powershell
@@ -45,26 +45,34 @@ For other clients, substitute your absolute installation path in both places.
 }
 ```
 
-Restart or refresh the client. Call `status` and check for `server_version="0.13.0"`, `tool_count=29` and `game_ready=true` at the title screen or in play. If the game is closed, tool discovery still works and the bridge reports `offline`. Use [stop-outer-wilds-mcp.cmd](stop-outer-wilds-mcp.cmd) to stop the managed server and tunnel. Close the game yourself.
+Restart or refresh the client. Call `status` and check for `server_version="0.16.0"`, `tool_count=21` and `game_ready=true` at the title screen or in play. If the game is closed, tool discovery still works and the bridge reports `offline`. Use [stop-outer-wilds-mcp.cmd](stop-outer-wilds-mcp.cmd) to stop the managed server and tunnel. Close the game yourself.
 
 ## Take a turn
 
 | Goal | Tools |
 | --- | --- |
-| Check the game and view the scene | `status`, `observe`, `view_screen` |
-| Start or resume, move, look, fly | `start_expedition`, `explore`, `look_at`, `pilot` |
-| Talk, listen or photograph | `dialogue`, `dialogue_until_choice`, `listen`, `scout` |
-| Combine inputs and pause | `sequence`, `advance_until`, `pause_game` |
+| Check the game and view the scene | `status`, `observe` |
+| Start an expedition, pause, resume or meditate | `menu` |
+| Walk, fly, take scout photos or aim | `act`, `look_at` |
+| Talk or read up to the next choice | `dialogue` |
+| Combine steps, wait for an event or listen | `sequence` |
 | Read discoveries and earned achievements | `get_ship_log`, `get_changes`, `get_achievements` |
 | Recover context and check receipts | `resume_context`, `recent_actions`, `get_action` |
-| Review recent footage | `replay_recent`, `get_last_moments` |
+| Review recent or last moments | `replay` |
 | Record and retrieve an MP4 | `start_recording`, `stop_recording`, `get_recording`, `read_recording` |
 | Keep a photo or a frame from a recording | `list_memories`, `save_memory`, `get_memory` |
 
-- Start with `observe`. Use the current token from `expedition` at the title screen, `dialogue` during conversation, or the latest action token during play. After acting, check `after` or observe again. If a reply is lost, use `recent_actions` or `get_action` before trying another input.
-- A sequence can run up to eight steps over six seconds. For example, set `stop_when` to `{"distance_traveled_m":2,"down_speed_gte":3}` to stop on either threshold. Inertia still applies. Target range uses the visible locked HUD reading.
-- Most actions try to hold game time for up to five minutes. Check `held`. Move or look manually to take control, or ask the agent to call `explore` with `action="release"` and a fresh token. Use the pause menu for longer breaks.
-- For a new chat, use `resume_context`. Save photos before changing profiles or leaving the game. Start recording **before** a moment you want to keep. Short rolling replays cannot be turned into permanent recordings.
+- Start with `observe`. Add `width=720` for an image. When the game cannot be photographed, `view_status=no_game_view` leaves the scene and its tokens at the top level.
+- Use the current token from `expedition` at the title screen, `dialogue` during conversations or the latest action token during play. For example, use `act(action="move", forward=0.5, duration_ms=250, token=…)` for a small step. Pass actual JSON numbers and booleans. Check `after` before the next action.
+- A sequence can run up to eight steps over six seconds. Include `stop_when={"distance_traveled_m":2,"down_speed_gte":3}` to stop on either threshold. Use `stop_on=["airborne","blocked"]` while walking. This also works in signalscope zoom. Inertia still applies. For a single event or listening session, pass `event="landed"` or `listen_ms=3000` and omit `steps`.
+- Most actions try to hold the game for up to five minutes. Check `held`. Move or look manually to take control, or call `act` with `action="release"` and a fresh token. For longer breaks use `menu(screen="pause", action="pause", token=…)`. Manual menu input revokes the pause token. Use `resume` to continue the loop. **Meditation ends the current loop and confirms the game's prompt.** Only use `meditate` with a fresh `pause_token` after checking `can_meditate` and deciding to end the loop.
+- In a new chat, call `resume_context`. Save photos before changing profiles or leaving the game. Start recording **before** a moment you want to keep. Short rolling replays cannot be turned into permanent recordings.
+
+## Upgrading to 0.16.0
+
+Close the game and stop the managed service. Run the installer again to update dependencies and the mod, then restart the service and reconnect your stdio client. Check both version fields in `status`. Clients now discover 21 tools. The server still accepts the previous names for older clients.
+
+Receipts are shared by HTTP and stdio within the active Steam account and game profile. To check a lost reply, connect to the same profile and call `get_action` with the original UUID. Preserve the original request and parameters on retries. Unknown outcomes remain reserved. Unattributed receipts from older versions are kept private. A `legacy_request` should be checked against the game before taking further action. Repeated album edits can restore an earlier title or note. Use a fresh request ID for a new edit or omit it.
 
 ## Saves and privacy
 

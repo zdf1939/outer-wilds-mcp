@@ -131,6 +131,8 @@ namespace OuterWildsMCP
                 beforeSubmit();
                 return new { status = "reading", visible };
             }
+            if (request["option"] != null && request["option"].Type != JTokenType.Null &&
+                request["option"].Type != JTokenType.Integer) return new { status = "invalid_option" };
             int? option = (int?)request["option"];
             if ((action == "choose") != option.HasValue || option < 1 || option > options.Length)
                 return new { status = "invalid_option" };

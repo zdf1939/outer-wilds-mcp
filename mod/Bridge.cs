@@ -110,11 +110,26 @@ namespace OuterWildsMCP
             try
             {
                 var op = (string)job.Request["op"];
-                if ((op == "input" || op == "dialogue" || op == "expedition" || op == "record" || op == "save") &&
-                    (string)job.Request["client_version"] != ModHelper.Manifest.Version.ToString())
+                if (op == "receipt_scope" || op == "input" || op == "dialogue" || op == "expedition" ||
+                    op == "record" || op == "save")
                 {
-                    Complete(job, new { status = "version_mismatch" });
-                    return;
+                    if ((string)job.Request["client_version"] != ModHelper.Manifest.Version.ToString())
+                    {
+                        RejectWrite(job, "version_mismatch");
+                        return;
+                    }
+                    var scope = ProfileScope();
+                    if (op == "receipt_scope")
+                    {
+                        Complete(job, new { status = scope == null ? "profile_unavailable" : "ok", scope });
+                        return;
+                    }
+                    // The selected profile can change between reservation and execution.
+                    if (scope == null || (string)job.Request["receipt_scope"] != scope)
+                    {
+                        RejectWrite(job, "profile_changed");
+                        return;
+                    }
                 }
                 if (op == "history" || op == "resume" || op == "album" || op == "memory" || op == "save")
                 {
@@ -194,6 +209,11 @@ namespace OuterWildsMCP
             Complete(job, new { status = "game_error", message = "游戏接口暂不可用，请观察现场核对结果。" });
         }
 
+        // Do not attach the new profile's tokens or journal a rejected request in it.
+        private void RejectWrite(Job job, string status) =>
+            Reply(job, new JObject { ["status"] = status, ["bridge_version"] = ModHelper.Manifest.Version.ToString() }
+                .ToString(Formatting.None));
+
         private void Complete(Job job, object result)
         {
             var value = JObject.FromObject(result);
@@ -204,11 +224,12 @@ namespace OuterWildsMCP
                     (string)value["status"] == "event_reached" && value["after"] == null))
                 value["after"] = JObject.FromObject(explorer.Execute(new JObject { ["op"] = "observe" }));
             if (op == "observe" || op == "achievements" || value["after"] != null ||
-                op == "screen" && (string)value["status"] == "ok")
+                op == "screen" && (string)value["state"]?["status"] == "ok")
                 achievements.Attach(value);
             if (currentTake != null && currentTake.Busy)
             {
                 if (op == "observe") value["recording"] = currentTake.Describe();
+                if (value["state"] is JObject screen) screen["recording"] = currentTake.Describe();
                 if (value["after"] is JObject snapshot) snapshot["recording"] = currentTake.Describe();
             }
             if (op == "observe") replay.Attach(value);
@@ -237,6 +258,11 @@ namespace OuterWildsMCP
                 catch (Exception) { value["storage_warning"] = true; }
                 reply = value.ToString(Formatting.None);
             }
+            Reply(job, reply);
+        }
+
+        private void Reply(Job job, string reply)
+        {
             lock (gate)
             {
                 if (pending != job) return;

@@ -36,7 +36,8 @@ $python = '.\.runtime\venv\Scripts\python.exe'
 
 | Signal | Next check |
 | --- | --- |
-| `server_ready=false` | Verify the managed HTTP process, version and 29-tool discovery. Check for a conflicting installation. |
+| Versions differ | Restart the managed service and reconnect any long-running stdio clients. Check that the game has loaded the rebuilt mod. |
+| `server_ready=false` | Verify the managed HTTP process, version and 21-tool discovery. Check for a conflicting installation. |
 | `tunnel_configured=false` | Expected for a local-only setup. |
 | `tunnel_ready=false` | Check `tunnel_warning` and `tunnel_poll_age_seconds`. Confirm that the proxy and credentials are available to the launcher. |
 | `bridge_status=offline` | Launch the modded game. Check the install path and version if it is already running. |

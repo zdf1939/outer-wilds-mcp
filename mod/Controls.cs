@@ -43,8 +43,11 @@ namespace OuterWildsMCP
         internal event Action<string> ControlLost;
         private void HandOff(string reason = "interrupted")
         {
-            if (!Owned && !Running && !dialogueHold && token == null) return;
-            if (Owned || Running || dialogueHold || Held) ControlLost?.Invoke(reason);
+            bool menuOwned = watchingMenu;
+            watchingMenu = false;
+            PauseToken = null;
+            if (!Owned && !Running && !dialogueHold && token == null && !menuOwned) return;
+            if (Owned || Running || dialogueHold || Held || menuOwned) ControlLost?.Invoke(reason);
             Owned = dialogueHold = false;
             body.Reset();
             ClearPhotos();
@@ -159,10 +162,11 @@ namespace OuterWildsMCP
         private static void AfterInput()
         {
             var pad = active;
-            if (pad == null || (!pad.Running && !pad.claimed && !pad.Owned && pad.token == null)) return;
+            if (pad == null || (!pad.Running && !pad.claimed && !pad.Owned && pad.token == null && !pad.watchingMenu)) return;
             try { pad.Apply(); }
-            catch
+            catch (Exception error)
             {
+                Debug.LogWarning("MCP input unavailable: " + error.GetType().Name + " at " + error.TargetSite?.Name);
                 pad.HandOff();
                 pad.holdAfter = false;
                 pad.Finish("game_error");
@@ -174,12 +178,16 @@ namespace OuterWildsMCP
         // contribution. The engine does the usual edge, release, consumption and mode checks.
         private void Apply()
         {
+            // Sample before the menu consumes the input. A released key on a later
+            // frame must never restore permission to resume or confirm meditation.
+            if (watchingMenu && ManualMenuInput()) HandOff("manual_input");
             bool manual = PlayScene && !Menu && (PhysicalInput() ||
                 OWInput.GetInputMode() == InputMode.Dialogue && (InputLibrary.select.IsNewlyPressed() ||
                 InputLibrary.up.IsNewlyPressed() || InputLibrary.down.IsNewlyPressed()));
             if (!PlayScene || Menu || manual)
             {
-                if (manual || !PlayScene || (Menu && !OwnMenu())) HandOff(manual ? "manual_input" : Menu ? "menu" : "scene_changed");
+                if (manual || !PlayScene || (Menu && !OwnMenu() && !watchingMenu))
+                    HandOff(manual ? "manual_input" : Menu ? "menu" : "scene_changed");
                 Invalidate(manual ? "manual_input" : Menu ? "menu" : "scene_changed");
                 Release();
                 holdAfter = false;
@@ -228,7 +236,8 @@ namespace OuterWildsMCP
                     settleUntil = now + 0.13f;
                 return;
             }
-            foreach (var pair in inputs) Press(pair.Key, pair.Value, verb == "burst" ? now : started);
+            if (first || !EquipmentStep)
+                foreach (var pair in inputs) Press(pair.Key, pair.Value, verb == "burst" ? now : started);
             first = false;
         }
 
@@ -258,7 +267,15 @@ namespace OuterWildsMCP
                 Finish("scene_changed");
             }
             else if (CheckStop() || CheckTransition()) return;
-            else if (releaseFrames >= 2 && Time.realtimeSinceStartup >= settleUntil) Finish(Result);
+            else if (releaseFrames >= 2 && Time.realtimeSinceStartup >= settleUntil)
+            {
+                if (Result == "input_sent" && EquipmentStep && !EquipmentChanged())
+                {
+                    if (Time.realtimeSinceStartup < until + .35f) return;
+                    Result = "context_changed";
+                }
+                Finish(Result);
+            }
             else if (Time.realtimeSinceStartup > until + 1.5f)
             {
                 holdAfter = false;
@@ -365,9 +382,6 @@ namespace OuterWildsMCP
 
         private bool Prepare(string action)
         {
-            var swapper = Locator.GetToolModeSwapper();
-            var tool = swapper ? swapper.GetToolMode() : ToolMode.None;
-            var probe = Locator.GetProbe();
             switch (action)
             {
                 case "burst": case "wait": case "move": case "steer": case "aim": break;
@@ -379,7 +393,7 @@ namespace OuterWildsMCP
                 case "flashlight": Button(InputLibrary.flashlight); break;
                 case "extend": if (mode != InputMode.Roasting) return false; Axis(InputLibrary.extendStick, 1); break;
                 case "retract": if (mode != InputMode.Roasting) return false; Axis(InputLibrary.extendStick, -1); break;
-                case "cancel": case "leave_seat": Button(InputLibrary.cancel); break;
+                case "unequip": case "cancel": case "leave_seat": Button(InputLibrary.cancel); break;
                 case "map": Button(InputLibrary.map); break;
                 case "zoom_in": Button(InputLibrary.mapZoomIn); break;
                 case "zoom_out": Button(InputLibrary.mapZoomOut); break;
@@ -390,25 +404,13 @@ namespace OuterWildsMCP
                 case "tool_right": Button(InputLibrary.toolOptionRight); break;
                 case "tool_up": Button(InputLibrary.toolOptionUp); break;
                 case "tool_down": Button(InputLibrary.toolOptionDown); break;
-                case "equip":
-                    if (tool == ToolMode.Probe || (!PlayerState.IsWearingSuit() && !PlayerState.AtFlightConsole())) return false;
-                    Button(InputLibrary.probeLaunch); break;
-                case "launch":
-                    if (tool != ToolMode.Probe || !probe || probe.IsLaunched() || flight.PhotoMode) return false;
-                    Button(InputLibrary.toolActionPrimary); break;
-                case "photo":
-                    if (tool != ToolMode.Probe || !probe || !(probe.IsLaunched() || flight.PhotoMode)) return false;
-                    Button(InputLibrary.toolActionPrimary); break;
-                case "recall":
-                    if (tool != ToolMode.Probe || !probe || !probe.IsLaunched() || probe.IsRetrieving()) return false;
-                    Button(InputLibrary.probeRetrieve); break;
-                case "lock": if (!flight.CanLock) return false; Button(InputLibrary.lockOn); break;
-                case "match":
-                    if (!flight.CanMatch) return false;
-                    Button(InputLibrary.matchVelocity); break;
+                case "equip": Button(InputLibrary.probeLaunch); break;
+                case "launch": case "photo": Button(InputLibrary.toolActionPrimary); break;
+                case "recall": Button(InputLibrary.probeRetrieve); break;
+                case "lock": Button(InputLibrary.lockOn); break;
+                case "match": Button(InputLibrary.matchVelocity); break;
                 case "landing_camera": Button(InputLibrary.landingCamera); break;
-                case "autopilot": if (!flight.CanFly) return false; Button(InputLibrary.autopilot); break;
-                case "abort": if (!flight.Flying) return false; Button(InputLibrary.autopilot); break;
+                case "autopilot": case "abort": Button(InputLibrary.autopilot); break;
                 case "log_mode": Button(InputLibrary.swapShipLogMode); break;
                 case "mark": Button(InputLibrary.markEntryOnHUD); break;
                 case "scroll_up": if (mode != InputMode.ShipComputer) return false; Axis(InputLibrary.scrollLogText, 1); break;
@@ -428,14 +430,17 @@ namespace OuterWildsMCP
             verb = (string)request["action"];
             string given = (string)request["token"];
             if (verb == "resume_menu") return Resume(given);
+            if (verb == "meditate_menu" && (string)request["group"] == "menu") return Meditate(given);
             var offered = Offer(prompts, blocked, false);
             if (offered == null || offered != given)
                 return new { status = "stale", token_reason = given == previous ? invalidatedBy : "unknown_token" };
             if (verb == "pause_menu") return Pause();
             mode = OWInput.GetInputMode();
             scene = LoadManager.GetCurrentScene();
-            bool ship = mode == InputMode.ShipCockpit || mode == InputMode.LandingCam;
+            bool ship = Cockpit(mode);
             bool sleeping = Sleeping;
+            if (!InputPlan.ValidInput(request) || request["duration_ms"]?.Type != JTokenType.Integer)
+                return new { status = "invalid_input" };
             if (verb == "release" || verb == "hold")
             {
                 Invalidate();
@@ -449,7 +454,7 @@ namespace OuterWildsMCP
             float x = (float?)request["right"] ?? 0, z = (float?)request["forward"] ?? 0;
             float y = (float?)request["up"] ?? 0, yaw = (float?)request["turn"] ?? 0, pitch = (float?)request["pitch"] ?? 0;
             int ms = (int)request["duration_ms"];
-            if (ms < 50 || ms > (verb == "wait" && (bool?)request["listen"] == true ? 10000 : 7000) || new[] { x, z, y, yaw, pitch }.Any(v => !(Math.Abs(v) <= 1)))
+            if (ms < 50 || ms > (verb == "wait" && (bool?)request["listen"] == true ? 10000 : 7000))
                 return new { status = "invalid_input" };
             inputs.Clear();
             float px = (float?)request["x"] ?? -1, py = (float?)request["y"] ?? -1;
@@ -460,7 +465,8 @@ namespace OuterWildsMCP
                     !(Math.Abs(horizontal ?? 0) <= 180 && Math.Abs(vertical ?? 0) <= 90)
                 : !(px >= 0 && px <= 1 && py >= 0 && py <= 1)))
                 return new { status = "invalid_input" };
-            if (!Prepare(verb) || !walk.Begin(verb == "aim", px, py, horizontal, vertical))
+            strict = (bool?)request["strict"] == true;
+            if (!CanExecute(request) || !Prepare(verb) || !walk.Begin(verb == "aim", px, py, horizontal, vertical))
                 return new { status = "unavailable" };
             if (!ship || mode == InputMode.LandingCam)
             {
@@ -479,10 +485,6 @@ namespace OuterWildsMCP
             }
             if (y > 0) Axis(InputLibrary.thrustUp, y);
             if (y < 0) Axis(InputLibrary.thrustDown, -y);
-            strict = (bool?)request["strict"] == true;
-            if (strict && verb == "primary" && (!Locator.GetToolModeSwapper() ||
-                Locator.GetToolModeSwapper().GetToolMode() != ToolMode.Translator))
-                return new { status = "unavailable" };
             if (strict && (sleeping || (!ship && mode != InputMode.Character && mode != InputMode.ScopeZoom) ||
                 ship && verb != "steer" && verb != "roll" && verb != "match" && verb != "wait"))
                 return new { status = "unavailable" };
@@ -492,19 +494,14 @@ namespace OuterWildsMCP
                 if (stop != null) return new { status = stop.EndsWith("_unavailable") ? "unavailable" : "event_reached",
                     stopped_on = stop, limits = LimitReadout, elapsed_ms = 0 };
             }
-            if (verb == "photo" && flight.Launcher)
-            {
-                photoLimit = 1;
-                photoWidth = 640;
-                Taken = 0;
-                Photos = new JArray();
-                launcher = flight.Launcher;
-                launcher.OnTakeSnapshot += OnPhoto;
-            }
+            StartChecks(request, (bool?)request["sequence_start"]);
+            StoppedOn = body.Missing(Wants);
+            if (StoppedOn != null)
+                return new { status = "unavailable", stopped_on = StoppedOn, elapsed_ms = 0 };
+            if (verb == "photo" && flight.Launcher) BeginPhotos(1, 640);
             if (verb == "burst" && !BeginBurst(request)) return new { status = "unavailable" };
             Owned = true;
             dialogueHold = false;
-            StartChecks(request, (bool?)request["sequence_start"]);
             Invalidate("consumed");
             Release();
             holdAfter = (bool)request["hold_after"];

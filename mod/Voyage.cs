@@ -61,7 +61,7 @@ namespace OuterWildsMCP
             return value;
         }
         private static JObject Intent(JObject req) => Pick(req, "action","forward","right","up","turn","pitch",
-            "x","y","right_deg","up_deg","duration_ms","option","camera","launch","stop_on","stop_when");
+            "x","y","right_deg","up_deg","duration_ms","expect_tool","option","camera","launch","stop_on","stop_when");
 
         private void Add(string kind, JObject row)
         {
@@ -147,15 +147,25 @@ namespace OuterWildsMCP
     public sealed partial class Bridge
     {
         private Voyage voyage;
+        // The title menu already has a selected profile, but has no open voyage.
+        // Keep this tag on the authenticated local bridge, never in a tool result.
+        private string ProfileScope()
+        {
+            var manager = StandaloneProfileManager.SharedInstance;
+            var profile = manager != null && manager.isInitialized ? manager.currentProfile : null;
+            if (profile == null || !SteamManager.Initialized || string.IsNullOrWhiteSpace(profile.profileName)) return null;
+            ulong account = Steamworks.SteamUser.GetSteamID().m_SteamID;
+            return account == 0 ? null : Voyage.Scope(key, account, profile.profileName);
+        }
         private void OpenVoyage(StandaloneProfileManager.ProfileData profile)
         {
             voyage = null;
-            if (profile == null || !SteamManager.Initialized) return;
-            ulong account = Steamworks.SteamUser.GetSteamID().m_SteamID;
-            string scope = Voyage.Scope(key,account,profile.profileName);
+            string scope = profile == null ? null : ProfileScope();
+            if (scope == null) return;
             voyage = new Voyage(Path.GetFullPath(Path.Combine(ModHelper.Manifest.ModFolderPath,"../../..")),scope);
         }
-        private void LogDeath(DeathType ignored) => voyage?.Event("death","player_death");
+        private void LogDeath(DeathType cause) =>
+            voyage?.Event("death", cause == DeathType.Meditation ? "meditation" : "player_death");
         private void Recall(Job job)
         {
             var req = job.Request;
